@@ -5,7 +5,12 @@ import { writeAuthentication } from "@hocuspocus/common";
 import { type Hocuspocus, HttpFallback } from "@hocuspocus/server";
 import test, { type ExecutionContext } from "ava";
 import * as encoding from "lib0/encoding";
-import { newHocuspocus, sleep } from "../utils/index.ts";
+import {
+	newHocuspocus,
+	newHocuspocusProvider,
+	sleep,
+	waitForSynced,
+} from "../utils/index.ts";
 import { retryableAssertion } from "../utils/retryableAssertion.ts";
 
 // Wire-level MessageType values (mirrors packages/server/src/types.ts).
@@ -1116,6 +1121,27 @@ test("a transport request with a malformed Host header gets 400", async (t) => {
 	// The server is still there.
 	const next = await fetch(`http://127.0.0.1:${port}/`);
 	t.is(await next.text(), "Welcome to Hocuspocus!");
+});
+
+test("onRequest runs for the request that opens a session, not for its POSTs", async (t) => {
+	const requests: string[] = [];
+	const hocuspocus = await newHocuspocus(t, {
+		httpFallback: true,
+		async onRequest({ request }) {
+			requests.push(`${request.method} ${request.url}`);
+		},
+	});
+
+	const provider = newHocuspocusProvider(
+		t,
+		hocuspocus,
+		{},
+		{ transports: ["sse"] },
+	);
+	await waitForSynced(provider);
+
+	t.is(requests.length, 1);
+	t.regex(requests[0], /^GET .*hp_transport=sse/);
 });
 
 test("an onRequest hook that rejects leaves no session", async (t) => {
