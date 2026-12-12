@@ -1,6 +1,9 @@
 "use client";
 
-import { HocuspocusProviderWebsocket } from "@hocuspocus/provider";
+import {
+	HocuspocusProviderWebsocket,
+	type HocuspocusTransport,
+} from "@hocuspocus/provider";
 // import {
 // 	TiptapCollabProvider,
 // 	TiptapCollabProviderWebsocket,
@@ -22,11 +25,23 @@ export default function Layout({
 	);
 
 	useEffect(() => {
+		// `?transports=sse` or `?transports=websocket,sse,polling` selects the
+		// transports. The server needs `httpFallback`, as in
+		// playground/backend/src/http-fallback.ts.
+		const transports = new URLSearchParams(window.location.search).get(
+			"transports",
+		);
+		const transportOptions = transports
+			? { transports: transports.split(",") as HocuspocusTransport[] }
+			: {};
+
 		const newlyCreatedSocket1 = new HocuspocusProviderWebsocket({
 			url: "ws://localhost:8000",
+			...transportOptions,
 		});
 		const newlyCreatedSocket2 = new HocuspocusProviderWebsocket({
 			url: "ws://localhost:8000",
+			...transportOptions,
 		});
 		// const newlyCreatedSocket = new TiptapCollabProviderWebsocket({
 		// 	appId: "",
