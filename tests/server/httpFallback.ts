@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import type { ServerResponse } from "node:http";
 import net from "node:net";
 import { writeAuthentication } from "@hocuspocus/common";
 import { type Hocuspocus, HttpFallback } from "@hocuspocus/server";
-import test from "ava";
+import test, { type ExecutionContext } from "ava";
 import * as encoding from "lib0/encoding";
 import { newHocuspocus, sleep } from "../utils/index.ts";
 import { retryableAssertion } from "../utils/retryableAssertion.ts";
@@ -897,6 +898,168 @@ test("destroy() closes sessions with 1001 and refuses new ones", async (t) => {
 	t.is(gone.status, 410);
 	t.is((await gone.json()).code, 1001);
 	t.is(await statusOf(open()), 503);
+});
+
+/**
+ * Start a server, open an event stream through it and authenticate a
+ * document on the stream. Then send the client long messages until the
+ * server has to wait for it: the socket buffers are full, and the rest is
+ * still on its way. A response a shutdown has to let finish.
+ */
+const openLongDownload = async (t: ExecutionContext) => {
+	let stream: ServerResponse | undefined;
+	const hocuspocus = await newHocuspocus(t, {
+		httpFallback: true,
+		// Runs for the request that opens the session: the event stream.
+		async onRequest({ response }) {
+			stream = response;
+		},
+	});
+	const base = hocuspocus.server!.httpURL;
+	const sessionId = randomUUID();
+	const response = await fetch(`${base}/?hp_sid=${sessionId}&hp_transport=sse`);
+	const reader = response.body!.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	const readUntil = async (seen: (text: string) => boolean) => {
+		while (!seen(text)) {
+			const { done, value } = await reader.read();
+			if (done) {
+				break;
+			}
+			text += decoder.decode(value, { stream: true });
+		}
+	};
+	await readUntil((seen) => seen.includes(":probe"));
+	const key = JSON.parse(/event: hp-open\ndata: (.*)\n/.exec(text)![1]).key;
+	await fetch(`${base}/?hp_sid=${sessionId}&hp_cursor=0&hp_seq=1`, {
+		method: "POST",
+		body: `${key}\n${base64(authFrame("shutdown-doc"))}`,
+	});
+	await readUntil((seen) => /^id: \d+$/m.test(seen));
+
+	// The server waits for the client once text waits in Node's buffers, which
+	// the OS does not take, and no `drain` comes: whatever the size of the
+	// socket buffers. About 10 MB of base64 per message.
+	const server = stream!;
+	const document = hocuspocus.documents.get("shutdown-doc")!;
+	let drains = 0;
+	server.on("drain", () => {
+		drains += 1;
+	});
+	for (let round = 1; ; round += 1) {
+		if (server.writableLength === 0) {
+			document.broadcastStateless("x".repeat(8_000_000));
+		}
+		const before = drains;
+		await sleep(200);
+		if (server.writableLength > 0 && drains === before) {
+			break;
+		}
+		if (round === 10) {
+			throw new Error("The server never had to wait for the client");
+		}
+	}
+
+	return {
+		hocuspocus,
+		stream: server,
+		reader,
+		/** Take the rest of the stream, as fast as it comes. */
+		readRest: async () => {
+			let rest = "";
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) {
+					return rest;
+				}
+				rest += decoder.decode(value, { stream: true });
+			}
+		},
+	};
+};
+
+test("destroy() waits for the close event to reach a client that is still downloading", async (t) => {
+	const { hocuspocus, stream, readRest } = await openLongDownload(t);
+	// The end of the stream was handed to the OS.
+	let finished = false;
+	stream.once("finish", () => {
+		finished = true;
+	});
+
+	let destroyed = false;
+	let finishedBefore = false;
+	const started = Date.now();
+	const destroy = hocuspocus.server!.destroy().then(() => {
+		destroyed = true;
+		// A signal handler exits here, and the process takes along what it has
+		// not handed to the OS yet.
+		finishedBefore = finished;
+	});
+	// The client takes nothing for a second: the server waits for it, and the
+	// close event waits behind the message.
+	await sleep(1000);
+	t.false(destroyed);
+
+	// Then everything. The shutdown goes on once the close event went out.
+	t.regex(
+		await readRest(),
+		/event: hp-close\ndata: \{"code":1001,"reason":"Going Away"\}\n\n$/,
+	);
+	await destroy;
+	t.true(finishedBefore);
+	// Well within the grace period: it was the client that ended the wait.
+	t.true(Date.now() - started < 4000);
+});
+
+test("destroy() gives up on a client that stops reading, after a while", async (t) => {
+	const { hocuspocus, stream, reader } = await openLongDownload(t);
+	const connection = stream.socket!;
+
+	const started = Date.now();
+	await hocuspocus.server!.destroy();
+	const elapsed = Date.now() - started;
+	t.true(elapsed >= 4900 && elapsed < 8000, `${elapsed} ms`);
+	// Nor does its connection keep the process alive until the write times
+	// out.
+	t.true(connection.destroyed);
+
+	await reader.cancel();
+});
+
+test("answers queued behind another on a connection that went away do not hold a later shutdown", async (t) => {
+	let requests = 0;
+	const hocuspocus = await newHocuspocus(t, {
+		httpFallback: true,
+		async onRequest() {
+			requests += 1;
+		},
+	});
+	const { port } = hocuspocus.server!.address;
+
+	// An event stream, and right behind it on the same connection, requests
+	// whose answers wait for the stream to end (pipelining).
+	const socket = net.connect(port, "127.0.0.1");
+	socket.on("error", () => {});
+	await new Promise((resolve) => socket.once("connect", resolve));
+	const request = (query: string) =>
+		`GET /?${query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`;
+	socket.write(
+		request(`hp_transport=sse&hp_sid=${randomUUID()}`) +
+			Array.from({ length: 10 }, () =>
+				request(`hp_sid=${randomUUID()}&hp_cursor=0`),
+			).join(""),
+	);
+	await retryableAssertion(t, (tt) => tt.is(requests, 11));
+	// The connection goes away before they could be sent. Node 22 does not
+	// tell their responses: they are given up once they had the time to flush.
+	socket.destroy();
+	await sleep(5500);
+
+	const started = Date.now();
+	await hocuspocus.server!.destroy();
+	const elapsed = Date.now() - started;
+	t.true(elapsed < 1000, `${elapsed} ms`);
 });
 
 test("a request without hp_sid is left to the server, whatever its URL", async (t) => {
