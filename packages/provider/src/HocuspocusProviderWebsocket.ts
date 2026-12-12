@@ -5,9 +5,11 @@ import * as encoding from "lib0/encoding";
 import * as time from "lib0/time";
 import EventEmitter from "./EventEmitter.ts";
 import type { HocuspocusProvider } from "./HocuspocusProvider.ts";
+import { HttpSocket, MAX_TIMEOUT } from "./HttpSocket.ts";
 import { IncomingMessage } from "./IncomingMessage.ts";
 import { CloseMessage } from "./OutgoingMessages/CloseMessage.ts";
 import {
+	type HocuspocusTransport,
 	MessageType,
 	type onAwarenessChangeParameters,
 	type onAwarenessUpdateParameters,
@@ -20,6 +22,8 @@ import {
 	type onStatusParameters,
 	WebSocketStatus,
 } from "./types.ts";
+
+const TRANSPORTS: HocuspocusTransport[] = ["websocket", "sse", "polling"];
 
 export type HocuspocusWebSocket = WebSocket & { identifier: string };
 export type HocusPocusWebSocket = HocuspocusWebSocket;
@@ -53,8 +57,31 @@ export interface CompleteHocuspocusProviderWebsocketConfiguration {
 
 	/**
 	 * Disconnect when no message is received for the defined amount of milliseconds.
+	 * WebSocket only: the HTTP transports have heartbeats, and a request that
+	 * goes without one past its deadline fails the socket.
 	 */
 	messageReconnectTimeout: number;
+	/**
+	 * Transports to connect with. Only the first one is used: `["sse"]`
+	 * connects over server-sent events, `["polling"]` over long-polling. The
+	 * HTTP transports need `httpFallback` on the server.
+	 * Default=["websocket"]
+	 */
+	transports: HocuspocusTransport[];
+	/**
+	 * Milliseconds an HTTP transport gets to open. Also bounds the retries of
+	 * HTTP transport requests.
+	 * Default=10000
+	 */
+	connectTimeout: number;
+	/**
+	 * Send cookies and HTTP authentication with the requests of the HTTP
+	 * transports to another origin, as a WebSocket handshake does anyway. The
+	 * server needs `allowCredentials` and a list of `allowedOrigins` in its
+	 * `httpFallback` options. Requests to the page's own origin carry them
+	 * either way. Default=false
+	 */
+	withCredentials: boolean;
 	/**
 	 * The delay between each attempt in milliseconds. You can provide a factor to have the delay grow exponentially.
 	 */
@@ -123,6 +150,12 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 		WebSocketPolyfill: undefined,
 		// TODO: this should depend on awareness.outdatedTime
 		messageReconnectTimeout: 30000,
+		// WebSocket only
+		transports: ["websocket"],
+		// 10 seconds
+		connectTimeout: 10000,
+		// no cookies for another origin
+		withCredentials: false,
 		// 1 second
 		delay: 1000,
 		// instant
@@ -156,6 +189,11 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 
 	webSocket: HocusPocusWebSocket | null = null;
 
+	/**
+	 * Transport of the current socket.
+	 */
+	transport: HocuspocusTransport | null = null;
+
 	webSocketHandlers: { [key: string]: any } = {};
 
 	shouldConnect = true;
@@ -179,9 +217,12 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 		super();
 		this.setConfiguration(configuration);
 
+		// `globalThis.WebSocket`, not `WebSocket`: in a runtime without
+		// WebSockets the bare name throws, also for a provider that only uses
+		// the HTTP transports.
 		this.configuration.WebSocketPolyfill = configuration.WebSocketPolyfill
 			? configuration.WebSocketPolyfill
-			: WebSocket;
+			: globalThis.WebSocket;
 
 		this.on("open", this.configuration.onOpen);
 		this.on("open", this.onOpen.bind(this));
@@ -261,7 +302,35 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 	public setConfiguration(
 		configuration: Partial<HocuspocusProviderWebsocketConfiguration> = {},
 	): void {
-		this.configuration = { ...this.configuration, ...configuration };
+		const next = { ...this.configuration, ...configuration };
+		// An option that is passed as `undefined` keeps its value.
+		next.transports ??= this.configuration.transports;
+		next.connectTimeout ??= this.configuration.connectTimeout;
+
+		// A copy: an empty slot of the list shows in it as `undefined`, which
+		// `every` would skip otherwise.
+		const transports = Array.isArray(next.transports)
+			? [...next.transports]
+			: [];
+		if (
+			transports.length === 0 ||
+			!transports.every((transport) => TRANSPORTS.includes(transport))
+		) {
+			throw new Error(
+				`transports must list at least one of: ${TRANSPORTS.join(", ")}`,
+			);
+		}
+		next.transports = transports;
+		if (
+			typeof next.connectTimeout !== "number" ||
+			!(next.connectTimeout >= 1 && next.connectTimeout <= MAX_TIMEOUT)
+		) {
+			throw new Error(
+				`connectTimeout must be a number between 1 and ${MAX_TIMEOUT}`,
+			);
+		}
+
+		this.configuration = next;
 
 		if (!this.configuration.autoConnect) {
 			this.shouldConnect = false;
@@ -374,6 +443,7 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 		});
 		this.webSocket.close();
 		this.webSocket = null;
+		this.transport = null;
 	}
 
 	createWebSocketConnection() {
@@ -385,10 +455,19 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 			this.lastMessageReceived = 0;
 			this.identifier += 1;
 
-			// Init the WebSocket connection
-			const ws = new this.configuration.WebSocketPolyfill(this.url);
+			// Init the connection: a WebSocket, or its stand-in for an HTTP transport
+			const [transport] = this.configuration.transports;
+			const ws =
+				transport === "websocket"
+					? new this.configuration.WebSocketPolyfill(this.url)
+					: new HttpSocket(this.url, {
+							transport,
+							withCredentials: this.configuration.withCredentials,
+							connectTimeout: this.configuration.connectTimeout,
+						});
 			ws.binaryType = "arraybuffer";
 			ws.identifier = this.identifier;
+			this.transport = transport;
 
 			this.attachWebSocketListeners(ws, reject);
 
@@ -466,6 +545,14 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 	checkConnection() {
 		// Don’t check the connection when it’s not even established
 		if (this.status !== WebSocketStatus.Connected) {
+			return;
+		}
+
+		// An HTTP transport watches its own requests: a stream or a poll that
+		// goes silent past its deadline fails, and the socket closes with 1006.
+		// Heartbeats are no messages, so this check would take an idle session
+		// for a dead one.
+		if (this.transport !== "websocket") {
 			return;
 		}
 
