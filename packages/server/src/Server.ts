@@ -272,6 +272,8 @@ export class Server<Context = any> {
 		// below for all documents to unload can end.
 		this.hocuspocus.isShuttingDown = true;
 
+		let fallbackDestroyed: Promise<void> | undefined;
+
 		await new Promise<void>((resolve) => {
 			this.httpServer.close();
 
@@ -293,7 +295,7 @@ export class Server<Context = any> {
 
 				// End every HTTP transport session with 1001 once the CLOSE
 				// messages above are queued; new sessions get 503.
-				this.httpFallback?.destroy();
+				fallbackDestroyed = this.httpFallback?.destroy();
 
 				// Flush any remaining debounced stores so documents unload
 				// promptly, even when unloadImmediately is false.
@@ -302,6 +304,10 @@ export class Server<Context = any> {
 				console.error(error);
 			}
 		});
+
+		// The responses on their way carry the close events: wait, for a
+		// while, until they went out, before the process may exit.
+		await fallbackDestroyed;
 
 		await this.hocuspocus.hooks("onDestroy", { instance: this.hocuspocus });
 	}
