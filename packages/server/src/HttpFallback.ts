@@ -1,3 +1,4 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
 	type CloseEvent,
 	type HttpTransportName,
@@ -6,6 +7,7 @@ import {
 } from "@hocuspocus/common";
 import type { Hocuspocus } from "./Hocuspocus.ts";
 import { HttpFallbackSession } from "./HttpFallbackSession.ts";
+import { toWebRequest, writeWebResponse } from "./util/nodeHttp.ts";
 
 export interface HttpFallbackConfiguration {
 	/**
@@ -289,13 +291,15 @@ function discard(
  *
  * `fetch` is a web-standard `Request → Response` handler and runs on every
  * runtime; route requests for which `matches` returns true to it, next to the
- * WebSocket upgrade.
+ * WebSocket upgrade. `handleNodeRequest` does the same for Node.js
+ * (Express, Koa, `node:http`).
  *
  * - Sessions live in this instance's memory. With several instances, the
  *   load balancer has to route by the `hp_sid` query parameter (or a sticky
  *   cookie).
  * - `onUpgrade` hooks do not run for HTTP sessions; gates implemented there
- *   must be repeated in front of `fetch`.
+ *   must be repeated in front of `fetch`. The built-in `Server` runs
+ *   `onRequest` for the request that opens a session.
  * - Hocuspocus' `timeout` also bounds how long a client may leave a delivered
  *   message unacknowledged, take nothing while messages wait for it, or keep
  *   a backlog larger than `maxPayload` and the messages on their way, before
@@ -367,6 +371,34 @@ export class HttpFallback<Context = any> {
 		// A client may stay silent for `timeout`, in the middle of a body too.
 		discard(request.body, this.hocuspocus.configuration.timeout);
 		return withHeaders(response, { ...RESPONSE_HEADERS, ...cors });
+	}
+
+	/**
+	 * Handle a transport request of a Node.js HTTP server. Never rejects.
+	 */
+	async handleNodeRequest(
+		request: IncomingMessage,
+		response: ServerResponse,
+		defaultContext?: Context,
+	): Promise<void> {
+		try {
+			let webRequest: Request | undefined;
+			try {
+				webRequest = toWebRequest(request);
+			} catch {
+				// A malformed Host header, or a method the fetch API refuses.
+			}
+
+			await writeWebResponse(
+				response,
+				webRequest
+					? await this.fetch(webRequest, defaultContext)
+					: withHeaders(text(400, "Bad request"), RESPONSE_HEADERS),
+			);
+		} catch (error) {
+			console.error(error);
+			response.destroy();
+		}
 	}
 
 	/**
