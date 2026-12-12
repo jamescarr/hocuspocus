@@ -23,6 +23,9 @@ import {
 	WebSocketStatus,
 } from "./types.ts";
 
+// How long a transport that failed to connect is skipped.
+const FAILED_TRANSPORT_TTL = 300_000;
+
 const TRANSPORTS: HocuspocusTransport[] = ["websocket", "sse", "polling"];
 
 export type HocuspocusWebSocket = WebSocket & { identifier: string };
@@ -62,15 +65,20 @@ export interface CompleteHocuspocusProviderWebsocketConfiguration {
 	 */
 	messageReconnectTimeout: number;
 	/**
-	 * Transports to connect with. Only the first one is used: `["sse"]`
-	 * connects over server-sent events, `["polling"]` over long-polling. The
-	 * HTTP transports need `httpFallback` on the server.
+	 * Transports tried in order on every connection attempt.
+	 * `["websocket", "sse", "polling"]` enables the HTTP fallbacks, `["sse"]`
+	 * uses server-sent events only. The HTTP transports need `httpFallback` on
+	 * the server. A WebSocket that fails to open is replaced within the
+	 * attempt; one that opens but stays silent only with the next attempt, so
+	 * with `maxAttempts: 1` it ends in `maxAttemptsFailed`.
 	 * Default=["websocket"]
 	 */
 	transports: HocuspocusTransport[];
 	/**
-	 * Milliseconds an HTTP transport gets to open. Also bounds the retries of
-	 * HTTP transport requests.
+	 * Milliseconds a transport gets to open before the next one is tried. Also
+	 * bounds the retries of HTTP transport requests. `timeout`, if set, has to
+	 * leave room for every transport: once it runs out, `maxAttemptsFailed` is
+	 * emitted while the transport in flight still gets its turn.
 	 * Default=10000
 	 */
 	connectTimeout: number;
@@ -193,6 +201,14 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 	 * Transport of the current socket.
 	 */
 	transport: HocuspocusTransport | null = null;
+
+	// Transport → time until which it is skipped.
+	private failedTransports = new Map<HocuspocusTransport, number>();
+
+	// Bounds the time a WebSocket takes to open and, once something was sent
+	// through it, to deliver its first message. Only used when there are other
+	// transports to turn to.
+	private connectTimer: ReturnType<typeof setTimeout> | null = null;
 
 	webSocketHandlers: { [key: string]: any } = {};
 
@@ -405,14 +421,65 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 		return retryPromise;
 	}
 
-	// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
-	attachWebSocketListeners(ws: HocusPocusWebSocket, reject: Function) {
+	/**
+	 * Listen to the given socket. Before it opens, a socket that fails moves the
+	 * connection attempt on to the `remaining` transports without emitting
+	 * `close`, `disconnect` or `status`.
+	 */
+	attachWebSocketListeners(
+		ws: HocusPocusWebSocket,
+		reject: (reason?: any) => void,
+		transport: HocuspocusTransport = "websocket",
+		remaining: HocuspocusTransport[] = [],
+	) {
 		const { identifier } = ws;
-		const onMessageHandler = (payload: any) => this.emit("message", payload);
-		const onCloseHandler = (payload: any) =>
+		let opened = false;
+		let receivedMessage = false;
+
+		// The socket failed. Returns whether the connection attempt moved on to
+		// the next transport; if not, the caller reports the failure.
+		const failOver = () => {
+			if (!receivedMessage) {
+				this.markTransportFailed(transport);
+			}
+			if (opened || remaining.length === 0 || !this.shouldConnect) {
+				return false;
+			}
+
+			this.cleanupWebSocket();
+			try {
+				this.openTransport(remaining, reject);
+			} catch (error) {
+				reject(error);
+			}
+			return true;
+		};
+
+		const onMessageHandler = (payload: any) => {
+			if (!receivedMessage) {
+				receivedMessage = true;
+				this.clearConnectTimer();
+				this.failedTransports.delete(transport);
+			}
+			this.emit("message", payload);
+		};
+		const onCloseHandler = (payload: any) => {
+			// 1006 says that the connection failed. Any other code is a decision
+			// of the server, which the next transport would get as well.
+			if (payload?.code === 1006 && failOver()) {
+				return;
+			}
 			this.emit("close", { event: payload });
-		const onOpenHandler = (payload: any) => this.emit("open", payload);
+		};
+		const onOpenHandler = (payload: any) => {
+			opened = true;
+			this.clearConnectTimer();
+			this.emit("open", payload);
+		};
 		const onErrorHandler = (err: any) => {
+			if (failOver()) {
+				return;
+			}
 			reject(err);
 		};
 
@@ -428,9 +495,131 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 		Object.keys(handlers).forEach((name) => {
 			ws.addEventListener(name, handlers[name]);
 		});
+
+		// HTTP sockets enforce their own deadline; a WebSocket-only configuration
+		// waits for the socket as long as it takes.
+		if (transport === "websocket" && this.configuration.transports.length > 1) {
+			this.armConnectTimer(this.configuration.connectTimeout);
+		}
+	}
+
+	private markTransportFailed(transport: HocuspocusTransport) {
+		// A socket that fails because of disconnect() (e.g. a WebSocket closed
+		// while connecting reports 1006) says nothing about the transport, and
+		// must not undo the reset disconnect() did.
+		if (!this.shouldConnect) {
+			return;
+		}
+		this.failedTransports.set(transport, Date.now() + FAILED_TRANSPORT_TTL);
+	}
+
+	/**
+	 * Give the current WebSocket `delay` ms, after which it counts as failed:
+	 * its `close` listener is called as if it had closed with 1006. The timer
+	 * never outlives its socket, `cleanupWebSocket` clears it.
+	 */
+	private armConnectTimer(delay: number) {
+		this.clearConnectTimer();
+		this.connectTimer = setTimeout(() => {
+			this.connectTimer = null;
+			if (this.webSocket) {
+				this.webSocketHandlers[this.webSocket.identifier]?.close({
+					code: 1006,
+					reason: "Connect timeout",
+				});
+			}
+		}, delay);
+	}
+
+	/**
+	 * A WebSocket whose upgrade passes but whose frames are dropped never
+	 * answers, and would be waited for forever. So with other transports to
+	 * turn to, a WebSocket that was sent something has `messageReconnectTimeout`
+	 * to deliver its first message.
+	 */
+	private expectFirstMessage() {
+		if (
+			this.connectionAttempt &&
+			!this.connectTimer &&
+			this.transport === "websocket" &&
+			this.configuration.transports.length > 1
+		) {
+			this.armConnectTimer(this.configuration.messageReconnectTimeout);
+		}
+	}
+
+	private clearConnectTimer() {
+		if (this.connectTimer) {
+			clearTimeout(this.connectTimer);
+			this.connectTimer = null;
+		}
+	}
+
+	/**
+	 * Transports for one connection attempt: the configured ones, without those
+	 * that failed recently. If every one failed recently, all of them, the one
+	 * that failed longest ago first: a WebSocket that opens but delivers nothing
+	 * cannot fail over within its attempt, and must not be retried first
+	 * forever while the HTTP transports wait behind it.
+	 */
+	private transportCandidates(): HocuspocusTransport[] {
+		const now = Date.now();
+		const candidates = this.configuration.transports.filter(
+			(transport) => (this.failedTransports.get(transport) ?? 0) <= now,
+		);
+		if (candidates.length > 0) {
+			return candidates;
+		}
+
+		return [...this.configuration.transports].sort(
+			(a, b) =>
+				(this.failedTransports.get(a) ?? 0) -
+				(this.failedTransports.get(b) ?? 0),
+		);
+	}
+
+	/**
+	 * Create a socket for the first candidate. A constructor that throws moves
+	 * on to the next candidate; with none left the error propagates.
+	 */
+	private openTransport(
+		candidates: HocuspocusTransport[],
+		reject: (reason?: any) => void,
+	) {
+		const [transport, ...rest] = candidates;
+		this.identifier += 1;
+
+		let ws: any;
+		try {
+			ws =
+				transport === "websocket"
+					? new this.configuration.WebSocketPolyfill(this.url)
+					: new HttpSocket(this.url, {
+							transport,
+							withCredentials: this.configuration.withCredentials,
+							connectTimeout: this.configuration.connectTimeout,
+						});
+		} catch (error) {
+			if (rest.length === 0) {
+				throw error;
+			}
+			this.markTransportFailed(transport);
+			this.openTransport(rest, reject);
+			return;
+		}
+
+		ws.binaryType = "arraybuffer";
+		ws.identifier = this.identifier;
+		this.transport = transport;
+
+		this.attachWebSocketListeners(ws, reject, transport, rest);
+
+		this.webSocket = ws;
 	}
 
 	cleanupWebSocket() {
+		this.clearConnectTimer();
+
 		if (!this.webSocket) {
 			return;
 		}
@@ -453,25 +642,8 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 				this.cleanupWebSocket();
 			}
 			this.lastMessageReceived = 0;
-			this.identifier += 1;
 
-			// Init the connection: a WebSocket, or its stand-in for an HTTP transport
-			const [transport] = this.configuration.transports;
-			const ws =
-				transport === "websocket"
-					? new this.configuration.WebSocketPolyfill(this.url)
-					: new HttpSocket(this.url, {
-							transport,
-							withCredentials: this.configuration.withCredentials,
-							connectTimeout: this.configuration.connectTimeout,
-						});
-			ws.binaryType = "arraybuffer";
-			ws.identifier = this.identifier;
-			this.transport = transport;
-
-			this.attachWebSocketListeners(ws, reject);
-
-			this.webSocket = ws;
+			this.openTransport(this.transportCandidates(), reject);
 
 			// Reset the status
 			this.status = WebSocketStatus.Connecting;
@@ -607,6 +779,10 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 	}
 
 	disconnect() {
+		// An explicit reconnect starts from the first transport again.
+		this.clearConnectTimer();
+		this.failedTransports.clear();
+
 		this.shouldConnect = false;
 		this.clearReconnectTimeout();
 
@@ -659,6 +835,7 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
 	send(message: any) {
 		if (this.webSocket?.readyState === WsReadyStates.Open) {
 			this.webSocket.send(message);
+			this.expectFirstMessage();
 		} else {
 			this.addToQueue(message);
 		}
