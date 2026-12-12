@@ -1,38 +1,11 @@
 import { randomUUID } from "node:crypto";
+import net from "node:net";
 import { writeAuthentication } from "@hocuspocus/common";
-import {
-	HttpFallback,
-	type HttpFallbackConfiguration,
-	type ServerConfiguration,
-} from "@hocuspocus/server";
-import test, { type ExecutionContext } from "ava";
+import { type Hocuspocus, HttpFallback } from "@hocuspocus/server";
+import test from "ava";
 import * as encoding from "lib0/encoding";
-import { newHocuspocus as newServer, sleep } from "../utils/index.ts";
+import { newHocuspocus, sleep } from "../utils/index.ts";
 import { retryableAssertion } from "../utils/retryableAssertion.ts";
-
-// `Server` gets its `httpFallback` option with the next change. Until then a
-// test server is given its handler here, where that option will put it.
-const newHocuspocus = async (
-	t: ExecutionContext,
-	{
-		httpFallback,
-		...options
-	}: Partial<ServerConfiguration> & {
-		httpFallback: true | Partial<HttpFallbackConfiguration>;
-	},
-) => {
-	const hocuspocus = await newServer(t, options);
-	const server = Object.assign(hocuspocus.server!, {
-		httpFallback: new HttpFallback(
-			hocuspocus,
-			httpFallback === true ? {} : httpFallback,
-		),
-	});
-	return Object.assign(hocuspocus, { server });
-};
-
-// What the helpers below take: a test server with its handler attached.
-type Hocuspocus = Awaited<ReturnType<typeof newHocuspocus>>;
 
 // Wire-level MessageType values (mirrors packages/server/src/types.ts).
 const MessageType = {
@@ -815,6 +788,40 @@ test("requests that break the protocol are refused and nothing of them is proces
 	await retryableAssertion(t, (tt) => tt.deepEqual(received, ["accepted"]));
 });
 
+test("a POST that is refused gets its answer, whatever the size of its body", async (t) => {
+	const hocuspocus = await newHocuspocus(t, {
+		httpFallback: { maxPayload: 1000 },
+	});
+	const session = await openSession(hocuspocus);
+	// Through the Node.js server. A body of this size is refused before it was
+	// read to its end, yet fits into the buffers of the connection: left
+	// unread, it costs every other request its answer.
+	let closed = 0;
+	hocuspocus.server!.httpServer.on("connection", (socket) => {
+		socket.on("close", () => {
+			closed += 1;
+		});
+	});
+	const post = async (sessionId: string, body: string) => {
+		const response = await fetch(
+			`${hocuspocus.server!.httpURL}/?hp_sid=${sessionId}&hp_cursor=0`,
+			{ method: "POST", body },
+		);
+		// Read to its end, so that the next request can use the same connection.
+		await response.text();
+		return response.status;
+	};
+	const body = "A".repeat(200_000);
+
+	for (let round = 0; round < 4; round += 1) {
+		t.is(await post(session.sessionId, `${session.key}\n${body}`), 413);
+		t.is(await post(randomUUID(), body), 404);
+	}
+	t.is(await post(session.sessionId, session.key), 204);
+	// Nor does a refusal cost the connection it came on.
+	t.is(closed, 0);
+});
+
 test("the rest of a refused body is given up once it stops arriving for the timeout", async (t) => {
 	const hocuspocus = await newHocuspocus(t, {
 		httpFallback: true,
@@ -890,4 +897,86 @@ test("destroy() closes sessions with 1001 and refuses new ones", async (t) => {
 	t.is(gone.status, 410);
 	t.is((await gone.json()).code, 1001);
 	t.is(await statusOf(open()), 503);
+});
+
+test("a request without hp_sid is left to the server, whatever its URL", async (t) => {
+	const hocuspocus = await newHocuspocus(t, { httpFallback: true });
+
+	// A path-only URL that contains "://" must not be mistaken for a full URL.
+	const response = await fetch(
+		`${hocuspocus.server!.httpURL}/?next=https://example.com`,
+	);
+	t.is(await response.text(), "Welcome to Hocuspocus!");
+});
+
+test("event streams and polls ask nginx not to buffer them", async (t) => {
+	const hocuspocus = await newHocuspocus(t, { httpFallback: true });
+	// Through the Node.js server, as a proxy in front of it sees them.
+	const open = (transport: string) =>
+		fetch(
+			`${hocuspocus.server!.httpURL}/?hp_transport=${transport}&hp_sid=${randomUUID()}`,
+		);
+
+	// Buffered, an event stream would not stream, and a poll would be taken at
+	// once, whatever the speed of the client, so its download would count
+	// against the timeout.
+	const stream = await open("sse");
+	t.is(stream.headers.get("x-accel-buffering"), "no");
+	await stream.body?.cancel();
+
+	const poll = await open("polling");
+	t.is(poll.headers.get("x-accel-buffering"), "no");
+	t.regex(await poll.text(), /event: hp-open\n/);
+});
+
+test("a transport request with a malformed Host header gets 400", async (t) => {
+	const hocuspocus = await newHocuspocus(t, { httpFallback: true });
+	const { port } = hocuspocus.server!.address;
+
+	const response = await new Promise<string>((resolve, reject) => {
+		const socket = net.connect(port, "127.0.0.1", () =>
+			socket.write(
+				`GET /?hp_transport=sse&hp_sid=${randomUUID()} HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n`,
+			),
+		);
+		let text = "";
+		socket.setEncoding("utf8");
+		socket.setTimeout(5000, () => socket.destroy(new Error("No response")));
+		socket.on("data", (chunk) => {
+			text += chunk;
+		});
+		socket.on("end", () => resolve(text));
+		socket.on("error", reject);
+	});
+	t.regex(response, /^HTTP\/1\.1 400/);
+
+	// The server is still there.
+	const next = await fetch(`http://127.0.0.1:${port}/`);
+	t.is(await next.text(), "Welcome to Hocuspocus!");
+});
+
+test("an onRequest hook that rejects leaves no session", async (t) => {
+	let refuse = true;
+	const hocuspocus = await newHocuspocus(t, {
+		httpFallback: true,
+		async onRequest({ response }) {
+			if (!refuse) {
+				return;
+			}
+			refuse = false;
+			response.writeHead(403);
+			response.end();
+			return Promise.reject();
+		},
+	});
+	const url = `${hocuspocus.server!.httpURL}/?hp_transport=polling&hp_sid=${randomUUID()}`;
+
+	const refused = await fetch(url);
+	t.is(refused.status, 403);
+	await refused.text();
+
+	// Had the refused request opened a session, its id would be taken (409).
+	const opened = await fetch(url);
+	t.is(opened.status, 200);
+	await opened.text();
 });
